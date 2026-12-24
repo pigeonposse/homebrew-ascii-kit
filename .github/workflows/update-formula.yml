@@ -1,0 +1,142 @@
+name: Update formula
+
+on:
+  repository_dispatch:
+    types:
+      - ascii-kit-release
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "ASCII Kit version to publish (without leading v)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-formula
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tap
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Update Formula/ascii-kit.rb
+        env:
+          VERSION: ${{ github.event.client_payload.version || inputs.version }}
+          REPO: pigeonposse/ascii-kit
+        run: |
+          set -euo pipefail
+
+          VERSION="${VERSION#v}"
+          if [[ -z "${VERSION}" ]]; then
+            echo "::error::No version provided."
+            exit 1
+          fi
+
+          base="https://github.com/${REPO}/releases/download/${VERSION}"
+          assets=(
+            "ascii-kit-macos-arm64.zip"
+            "ascii-kit-macos-x64.zip"
+            "ascii-kit-linux-arm64.zip"
+            "ascii-kit-linux-x64.zip"
+          )
+
+          checksums_file="$(mktemp)"
+          trap 'rm -f "${checksums_file}"' EXIT
+
+          if curl -fsSL "${base}/ascii-kit-checksums.txt" -o "${checksums_file}"; then
+            echo "Using published ascii-kit-checksums.txt"
+          else
+            echo "ascii-kit-checksums.txt not found; computing checksums from release assets"
+            : > "${checksums_file}"
+            for asset in "${assets[@]}"; do
+              sha="$(curl -fsSL "${base}/${asset}" | sha256sum | cut -d' ' -f1)"
+              echo "${sha}  ${asset}" >> "${checksums_file}"
+            done
+          fi
+
+          get_sha() {
+            local asset="$1"
+            awk -v file="${asset}" '$2 == file || $2 == "*" file { print $1; exit }' "${checksums_file}"
+          }
+
+          macos_arm_sha="$(get_sha ascii-kit-macos-arm64.zip)"
+          macos_x64_sha="$(get_sha ascii-kit-macos-x64.zip)"
+          linux_arm_sha="$(get_sha ascii-kit-linux-arm64.zip)"
+          linux_x64_sha="$(get_sha ascii-kit-linux-x64.zip)"
+
+          for pair in \
+            "macos-arm64:${macos_arm_sha}" \
+            "macos-x64:${macos_x64_sha}" \
+            "linux-arm64:${linux_arm_sha}" \
+            "linux-x64:${linux_x64_sha}"; do
+            name="${pair%%:*}"
+            sha="${pair#*:}"
+            if [[ ! "${sha}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid or missing sha256 for ${name}"
+              exit 1
+            fi
+          done
+
+          mkdir -p Formula
+          cat > Formula/ascii-kit.rb <<RUBY
+          class AsciiKit < Formula
+            desc "Modern toolkit and CLI for working with ASCII"
+            homepage "https://github.com/pigeonposse/ascii-kit"
+            license "GPL-3.0-only"
+            version "${VERSION}"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/pigeonposse/ascii-kit/releases/download/${VERSION}/ascii-kit-macos-arm64.zip"
+                sha256 "${macos_arm_sha}"
+              end
+
+              on_intel do
+                url "https://github.com/pigeonposse/ascii-kit/releases/download/${VERSION}/ascii-kit-macos-x64.zip"
+                sha256 "${macos_x64_sha}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/pigeonposse/ascii-kit/releases/download/${VERSION}/ascii-kit-linux-arm64.zip"
+                sha256 "${linux_arm_sha}"
+              end
+
+              on_intel do
+                url "https://github.com/pigeonposse/ascii-kit/releases/download/${VERSION}/ascii-kit-linux-x64.zip"
+                sha256 "${linux_x64_sha}"
+              end
+            end
+
+            def install
+              binary = if OS.mac?
+                Hardware::CPU.arm? ? "ascii-kit-macos-arm64" : "ascii-kit-macos-x64"
+              else
+                Hardware::CPU.arm? ? "ascii-kit-linux-arm64" : "ascii-kit-linux-x64"
+              end
+              bin.install binary => "ascii-kit"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/ascii-kit --version")
+              assert_match "test", shell_output("#{bin}/ascii-kit qr test")
+            end
+          end
+          RUBY
+
+          if git diff --quiet -- Formula/ascii-kit.rb && git ls-files --error-unmatch Formula/ascii-kit.rb >/dev/null 2>&1; then
+            echo "Formula already up to date for ${VERSION}"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/ascii-kit.rb
+          git commit -m "chore: update ascii-kit to ${VERSION}"
+          git push

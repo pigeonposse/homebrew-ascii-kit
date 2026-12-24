@@ -1,0 +1,36 @@
+name: Checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  formula:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        uses: Homebrew/actions/setup-homebrew@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.18
+
+      - name: Check formula
+        run: |
+          if [ ! -f Formula/ascii-kit.rb ]; then
+            echo "Formula/ascii-kit.rb has not been generated yet; skipping checks."
+            exit 0
+          fi
+          brew style Formula/ascii-kit.rb
+          brew audit --strict --online "${{ steps.set-up-homebrew.outputs.tap-name }}/ascii-kit"
+          brew install "${{ steps.set-up-homebrew.outputs.tap-name }}/ascii-kit"
+          brew test "${{ steps.set-up-homebrew.outputs.tap-name }}/ascii-kit"
